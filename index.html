@@ -30,11 +30,18 @@ nav{position:fixed;bottom:0;left:0;right:0;display:flex;background:#1a1d25;paddi
 nav button{flex:1;background:none;color:var(--dim)}
 nav button.on{color:var(--accent);background:none}
 a{color:var(--accent)}
+.reel{display:flex;gap:10px;overflow-x:auto;padding-bottom:8px}
+.tile{flex:none;width:110px;height:165px;padding:0;position:relative;overflow:hidden;border-radius:10px}
+.tile img{width:100%;height:100%;object-fit:cover}
+.tile i{position:absolute;top:4px;right:4px;background:var(--accent);color:#14161c;border-radius:9px;padding:0 6px;font-style:normal;font-weight:700}
+.shade{position:fixed;inset:0;background:#000a;display:flex;align-items:flex-end;justify-content:center;z-index:2}
+.sheet{background:var(--card);width:100%;max-width:640px;max-height:85vh;overflow:auto;border-radius:16px 16px 0 0;padding:16px 16px calc(24px + env(safe-area-inset-bottom))}
 </style>
 </head>
 <body>
 <main id="screen"></main>
 <nav id="tabs"></nav>
+<div id="popup"></div>
 
 <script>
 /* ---------- 1. SAVED DATA (stays on your phone) ---------- */
@@ -74,6 +81,7 @@ const totalCount = s => s.seasons.filter(x => x.n > 0).reduce((t, x) => t + x.co
 
 let tab = 'search', movieList = 'want', openShow = null, openSeason = null;
 let query = '', results = [], message = '', episodes = {};
+let feed = 'trending', reels = {movie:{items:[], page:0}, tv:{items:[], page:0}}, popup = null, busy = false;
 
 /* ---------- 4. THE SCREENS ---------- */
 function movieButtons(id) {
@@ -88,7 +96,7 @@ const views = {
     return `<h1>Search</h1>
       ${data.key ? '' : '<p class="dim">First add your free TMDB key in Settings.</p>'}
       <form id="searchForm"><input id="q" type="search" placeholder="Movie or TV show name" value="${esc(query)}"></form>
-      <div id="results">${resultList()}</div>`;
+      <div id="results">${query ? resultList() : discover()}</div>`;
   },
   movies() {
     const list = Object.entries(data.movies).filter(([, m]) => m.status === movieList).sort((a, b) => a[1].title.localeCompare(b[1].title));
@@ -98,8 +106,13 @@ const views = {
   tv() {
     if (openShow) return showPage(openShow);
     const list = Object.entries(data.shows).sort((a, b) => a[1].title.localeCompare(b[1].title));
-    return `<h1>TV shows</h1>${list.map(([id, s]) => `<div class="card" data-do="open:${id}">${picture(s.poster)}<div><b>${esc(s.title)}</b> <span class="dim">${esc(s.year)}</span>
-      <p class="dim">${seenCount(s)} of ${totalCount(s)} episodes watched</p></div></div>`).join('') || '<p class="dim">No shows yet. Add them from Search.</p>'}`;
+    const card = ([id, s]) => `<div class="card" data-do="open:${id}">${picture(s.poster)}<div><b>${esc(s.title)}</b> <span class="dim">${esc(s.year)}</span>
+      <p class="dim">${seenCount(s)} of ${totalCount(s)} episodes watched</p></div></div>`;
+    const group = (name, test) => { const found = list.filter(([, s]) => test(s)); return found.length ? `<h3>${name}</h3>` + found.map(card).join('') : ''; };
+    return `<h1>TV shows</h1>${group('Watching', s => seenCount(s) && seenCount(s) < totalCount(s))}
+      ${group('Want to watch', s => !seenCount(s))}
+      ${group('Watched', s => seenCount(s) && seenCount(s) >= totalCount(s))}
+      ${list.length ? '' : '<p class="dim">No shows yet. Add them from Search.</p>'}`;
   },
   services() {
     return `<h1>Streaming services</h1><p class="dim">Switch on the ones you pay for now. This is only a note for you. It does not sign up or cancel anything.</p>
@@ -125,6 +138,66 @@ function resultList() {
     ${r.type === 'movie' ? movieButtons(r.id) : data.shows[r.id] ? button('Open show', 'open:' + r.id) : button('Add show', 'addshow:' + i, true)}</div></div>`).join('');
 }
 
+// Turns one TMDB result into the few details this app uses.
+const simple = (r, type) => ({id: String(r.id), type, title: r.title || r.name, overview: r.overview,
+  year: (r.release_date || r.first_air_date || '').slice(0, 4), poster: r.poster_path});
+const findItem = (type, id) => [popup, ...results, ...reels[type].items].find(r => r && r.type === type && r.id === id);
+
+function discover() {
+  if (!data.key) return '';
+  const reel = (type, name) => `<h3>${name}</h3><div class="reel" id="reel-${type}">
+    ${reels[type].items.map(r => `<button class="tile" data-do="info:${type}:${r.id}" aria-label="${esc(r.title)}">
+      ${r.poster ? picture(r.poster) : esc(r.title)}${(type === 'movie' ? data.movies : data.shows)[r.id] ? '<i>✓</i>' : ''}</button>`).join('')}
+    <button class="tile" data-do="more:${type}">${reels[type].items.length ? 'More ›' : 'Load'}</button></div>`;
+  return `<div class="row">${button('Trending this week', 'feed:trending', feed === 'trending')}${button('Popular', 'feed:popular', feed === 'popular')}</div>
+    ${message ? `<p class="dim">${esc(message)}</p>` : ''}${reel('movie', 'Movies')}${reel('tv', 'TV shows')}`;
+}
+
+async function loadReel(type) {
+  const reel = reels[type], wanted = feed;
+  if (!data.key || reel.loading) return;
+  reel.loading = true;
+  try {
+    const path = wanted === 'trending' ? `/trending/${type}/week` : `/${type}/popular`;
+    const found = await tmdb(path, {page: reel.page + 1});
+    if (reels[type] === reel) {
+      reel.page++;
+      reel.items.push(...found.results.map(r => simple(r, type)).filter(r => !reel.items.some(x => x.id === r.id)));
+    }
+  } catch (e) { message = 'Could not load suggestions. Check your internet and key.'; }
+  reel.loading = false;
+  draw();
+}
+
+function popupView() {
+  if (!popup) return '';
+  const r = popup, show = data.shows[r.id];
+  const actions = r.type === 'movie' ? movieButtons(r.id) : `<div class="row">${
+    show ? button('Mark all aired as watched', 'tvseen:' + r.id) + button('Open show', 'open:' + r.id)
+         : button('Want to watch', 'tvwant:' + r.id) + button('Watched', 'tvseen:' + r.id)}</div>`;
+  return `<div class="shade" data-do="close"><div class="sheet" data-do="stay">
+    <div class="row">${button('✕ Close', 'close')}</div>
+    <h2>${esc(r.title)} <span class="dim">${esc(r.year)}</span></h2>
+    ${actions}${busy ? '<p class="dim">Saving…</p>' : ''}${message ? `<p class="dim">${esc(message)}</p>` : ''}
+    <p>${esc(r.overview || 'No summary available.')}</p></div></div>`;
+}
+
+// Adds a show. If "watched" is true, also ticks every episode that has aired.
+async function addShow(r, watched) {
+  const show = data.shows[r.id] || {title: r.title, year: r.year, poster: r.poster, seen: {}};
+  show.seasons = await loadShow(r.id);
+  const seen = {...show.seen};
+  if (watched) {
+    const today = new Date().toLocaleDateString('en-CA');
+    for (const season of show.seasons.filter(x => x.n > 0)) {
+      const eps = (await tmdb(`/tv/${r.id}/season/${season.n}`)).episodes;
+      eps.filter(e => e.air_date && e.air_date <= today).forEach(e => seen[season.n + ':' + e.episode_number] = true);
+    }
+  }
+  data.shows[r.id] = {...show, seen};
+  save();
+}
+
 function showPage(id) {
   const s = data.shows[id];
   return `<div class="row">${button('‹ All shows', 'back')}${button('Remove show', 'delshow:' + id)}</div>
@@ -142,7 +215,10 @@ function showPage(id) {
 }
 
 function draw() {
+  const scrolled = [...document.querySelectorAll('.reel')].map(el => [el.id, el.scrollLeft]);
   screen.innerHTML = views[tab]();
+  scrolled.forEach(([id, x]) => { const el = document.getElementById(id); if (el) el.scrollLeft = x; });
+  document.getElementById('popup').innerHTML = popupView();
   document.getElementById('tabs').innerHTML = [['search','Search'],['movies','Movies'],['tv','TV'],['services','Services'],['settings','Settings']]
     .map(([id, label]) => button(label, 'tab:' + id, tab === id)).join('');
 }
@@ -156,9 +232,7 @@ async function search() {
   try {
     const found = await tmdb('/search/multi', {query: asked, include_adult: false});
     if (asked !== query) return;
-    results = found.results.filter(r => r.media_type === 'movie' || r.media_type === 'tv').map(r => ({
-      id: String(r.id), type: r.media_type, title: r.title || r.name,
-      year: (r.release_date || r.first_air_date || '').slice(0, 4), poster: r.poster_path}));
+    results = found.results.filter(r => r.media_type === 'movie' || r.media_type === 'tv').map(r => simple(r, r.media_type));
     message = results.length ? '' : 'Nothing found.';
   } catch (e) { message = e.message === 'Failed to fetch' ? 'No internet connection.' : e.message; }
   draw();
@@ -174,12 +248,25 @@ async function loadShow(id) {
 async function act(action) {
   const [what, a, b] = action.split(':');
   message = '';
-  if (what === 'tab') { tab = a; openShow = null; }
+  if (what === 'stay') return;
+  if (what === 'tab') { tab = a; openShow = null; popup = null; }
+  if (what === 'close') popup = null;
+  if (what === 'info') popup = findItem(a, b);
+  if (what === 'more') return loadReel(a);
+  if (what === 'feed' && feed !== a) { feed = a; reels = {movie:{items:[], page:0}, tv:{items:[], page:0}}; }
+  if (what === 'tvwant' || what === 'tvseen') {
+    if (busy) return;
+    const r = findItem('tv', a);
+    busy = true; draw();
+    try { await addShow(r, what === 'tvseen'); }
+    catch (e) { message = 'Could not save this show. Try again.'; }
+    busy = false;
+  }
   if (what === 'list') movieList = a;
   if (what === 'movie') {
     if (a === 'remove') delete data.movies[b];
     else {
-      const m = data.movies[b] || results.find(r => r.type === 'movie' && r.id === b);
+      const m = data.movies[b] || findItem('movie', b);
       data.movies[b] = {title: m.title, year: m.year, poster: m.poster, status: a};
     }
     save();
@@ -187,12 +274,12 @@ async function act(action) {
   if (what === 'addshow') {
     const r = results[a];
     try {
-      data.shows[r.id] = {title: r.title, year: r.year, poster: r.poster, seasons: await loadShow(r.id), seen: {}};
-      save(); tab = 'tv'; openShow = r.id; openSeason = null;
+      await addShow(r, false);
+      tab = 'tv'; openShow = r.id; openSeason = null;
     } catch (e) { message = e.message; }
   }
   if (what === 'open') {
-    tab = 'tv'; openShow = a; openSeason = null; draw();
+    tab = 'tv'; openShow = a; openSeason = null; popup = null; draw();
     try { data.shows[a].seasons = await loadShow(a); save(); } catch (e) {}
   }
   if (what === 'back') openShow = null;
@@ -235,6 +322,7 @@ async function act(action) {
     } catch (e) { alert('That does not look like a backup from this app.'); return; }
   }
   draw();
+  if (tab === 'search' && !query) ['movie', 'tv'].filter(t => !reels[t].page).forEach(loadReel);
 }
 
 document.addEventListener('click', e => {
@@ -250,6 +338,14 @@ document.addEventListener('change', e => {
     save(); draw();
   }
 });
+// Emptying the search box brings the suggestions back.
+document.addEventListener('input', e => {
+  if (e.target.id === 'q' && !e.target.value && query) {
+    query = ''; results = []; message = '';
+    document.getElementById('results').innerHTML = discover();
+    ['movie', 'tv'].filter(t => !reels[t].page).forEach(loadReel);
+  }
+});
 document.addEventListener('submit', e => {
   e.preventDefault();
   if (e.target.id === 'searchForm') { query = document.getElementById('q').value.trim(); document.activeElement.blur(); if (query) search(); }
@@ -259,6 +355,7 @@ document.addEventListener('submit', e => {
   }
 });
 draw();
+['movie', 'tv'].forEach(loadReel);
 </script>
 </body>
 </html>
