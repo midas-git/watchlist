@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Watching</title>
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#14161c">
+<link rel="apple-touch-icon" href="icon.png">
+<link rel="manifest" href="manifest.json">
+<style>
+/* ---------- LOOKS: colors, sizes, spacing ---------- */
+:root{--bg:#14161c;--card:#1f222b;--text:#f1f1f4;--dim:#9a9fad;--accent:#f5b942}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.4 -apple-system,system-ui,sans-serif;padding:env(safe-area-inset-top) 0 calc(80px + env(safe-area-inset-bottom))}
+main{max-width:640px;margin:auto;padding:16px}
+h1{font-size:26px;margin:4px 0 14px}
+p.dim,.dim{color:var(--dim);font-size:14px}
+input,textarea{width:100%;font-size:16px;padding:12px;border-radius:10px;border:1px solid #383d4a;background:var(--card);color:var(--text)}
+button{font:inherit;font-size:14px;padding:9px 12px;border-radius:9px;border:0;background:#343946;color:var(--text);cursor:pointer}
+button.on{background:var(--accent);color:#14161c;font-weight:600}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}
+.card{display:flex;gap:12px;background:var(--card);border-radius:12px;padding:10px;margin:10px 0}
+.card img,.noimg{width:62px;height:93px;border-radius:6px;background:#343946;flex:none;object-fit:cover}
+.card>div{flex:1;min-width:0}
+.line{display:flex;align-items:center;gap:12px;background:var(--card);border-radius:10px;padding:12px;margin:6px 0}
+.line>span{flex:1;min-width:0}
+input[type=checkbox]{width:24px;height:24px;accent-color:var(--accent);flex:none}
+nav{position:fixed;bottom:0;left:0;right:0;display:flex;background:#1a1d25;padding:6px 4px calc(6px + env(safe-area-inset-bottom))}
+nav button{flex:1;background:none;color:var(--dim)}
+nav button.on{color:var(--accent);background:none}
+a{color:var(--accent)}
+</style>
+</head>
+<body>
+<main id="screen"></main>
+<nav id="tabs"></nav>
+
+<script>
+/* ---------- 1. SAVED DATA (stays on your phone) ---------- */
+const SAVE_NAME = 'watching-v1';
+const START = {
+  key: '',
+  movies: {},   // id -> {title, year, poster, status:'want' or 'watched'}
+  shows: {},    // id -> {title, year, poster, seasons:[], seen:{'1:3':true}}
+  services: ['Netflix','Prime Video','Disney+','Hulu','Max','Apple TV','Paramount+','Peacock','Crunchyroll','YouTube Premium'].map(n => ({name:n, paying:false}))
+};
+let data = JSON.parse(JSON.stringify(START));
+try { Object.assign(data, JSON.parse(localStorage.getItem(SAVE_NAME)) || {}); } catch (e) {}
+function save() {
+  try { localStorage.setItem(SAVE_NAME, JSON.stringify(data)); }
+  catch (e) { alert('Could not save on this device.'); }
+}
+
+/* ---------- 2. GETTING INFO FROM TMDB ---------- */
+async function tmdb(path, params = {}) {
+  const url = new URL('https://api.themoviedb.org/3' + path);
+  Object.entries(params).forEach(([k, v]) => url.searchParams.set(k, v));
+  const options = {};
+  if (data.key.startsWith('eyJ')) options.headers = {Authorization: 'Bearer ' + data.key};  // long token
+  else url.searchParams.set('api_key', data.key);                                           // short key
+  const res = await fetch(url, options);
+  if (!res.ok) throw new Error(res.status === 401 ? 'TMDB did not accept your key. Check it in Settings.' : 'TMDB had a problem. Try again.');
+  return res.json();
+}
+
+/* ---------- 3. SMALL HELPERS ---------- */
+const screen = document.getElementById('screen');
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const picture = p => p ? `<img src="https://image.tmdb.org/t/p/w154${esc(p)}" alt="">` : '<div class="noimg"></div>';
+const button = (label, action, on) => `<button class="${on ? 'on' : ''}" data-do="${action}">${label}</button>`;
+const seenCount = s => Object.keys(s.seen).filter(k => !k.startsWith('0:')).length;
+const totalCount = s => s.seasons.filter(x => x.n > 0).reduce((t, x) => t + x.count, 0);
+
+let tab = 'search', movieList = 'want', openShow = null, openSeason = null;
+let query = '', results = [], message = '', episodes = {};
+
+/* ---------- 4. THE SCREENS ---------- */
+function movieButtons(id) {
+  const m = data.movies[id];
+  return `<div class="row">${button('Want to watch', 'movie:want:' + id, m?.status === 'want')}
+    ${button('Watched', 'movie:watched:' + id, m?.status === 'watched')}
+    ${m ? button('Remove', 'movie:remove:' + id) : ''}</div>`;
+}
+
+const views = {
+  search() {
+    return `<h1>Search</h1>
+      ${data.key ? '' : '<p class="dim">First add your free TMDB key in Settings.</p>'}
+      <form id="searchForm"><input id="q" type="search" placeholder="Movie or TV show name" value="${esc(query)}"></form>
+      <div id="results">${resultList()}</div>`;
+  },
+  movies() {
+    const list = Object.entries(data.movies).filter(([, m]) => m.status === movieList).sort((a, b) => a[1].title.localeCompare(b[1].title));
+    return `<h1>Movies</h1><div class="row">${button('Want to watch', 'list:want', movieList === 'want')}${button('Watched', 'list:watched', movieList === 'watched')}</div>
+      ${list.map(([id, m]) => `<div class="card">${picture(m.poster)}<div><b>${esc(m.title)}</b> <span class="dim">${esc(m.year)}</span>${movieButtons(id)}</div></div>`).join('') || '<p class="dim">Nothing here yet. Add movies from Search.</p>'}`;
+  },
+  tv() {
+    if (openShow) return showPage(openShow);
+    const list = Object.entries(data.shows).sort((a, b) => a[1].title.localeCompare(b[1].title));
+    return `<h1>TV shows</h1>${list.map(([id, s]) => `<div class="card" data-do="open:${id}">${picture(s.poster)}<div><b>${esc(s.title)}</b> <span class="dim">${esc(s.year)}</span>
+      <p class="dim">${seenCount(s)} of ${totalCount(s)} episodes watched</p></div></div>`).join('') || '<p class="dim">No shows yet. Add them from Search.</p>'}`;
+  },
+  services() {
+    return `<h1>Streaming services</h1><p class="dim">Switch on the ones you pay for now. This is only a note for you. It does not sign up or cancel anything.</p>
+      ${data.services.map((s, i) => `<label class="line"><span>${esc(s.name)}</span><input type="checkbox" data-service="${i}" ${s.paying ? 'checked' : ''}>${button('✕', 'delservice:' + i)}</label>`).join('')}
+      <form id="serviceForm" class="row"><input id="newService" placeholder="Add another service"></form>`;
+  },
+  settings() {
+    return `<h1>Settings</h1><p>TMDB key</p>
+      <input id="key" value="${esc(data.key)}" placeholder="Paste your key here" autocomplete="off">
+      <div class="row">${button('Save key', 'savekey', true)}</div>
+      <p class="dim">Get one free at <a href="https://www.themoviedb.org/settings/api" target="_blank" rel="noopener">themoviedb.org</a>.</p>
+      <p>Backup</p><div class="row">${button('Make backup', 'backup')}${button('Restore backup', 'restore')}</div>
+      <textarea id="backupBox" rows="5" placeholder="Backup text appears here. To restore, paste it here and tap Restore."></textarea>
+      <p class="dim">${esc(message)}</p>
+      <p class="dim">This product uses the TMDB API but is not endorsed or certified by TMDB.</p>`;
+  }
+};
+
+function resultList() {
+  if (message && tab === 'search') return `<p class="dim">${esc(message)}</p>`;
+  return results.map((r, i) => `<div class="card">${picture(r.poster)}<div><b>${esc(r.title)}</b>
+    <p class="dim">${r.type === 'tv' ? 'TV show' : 'Movie'} ${esc(r.year)}</p>
+    ${r.type === 'movie' ? movieButtons(r.id) : data.shows[r.id] ? button('Open show', 'open:' + r.id) : button('Add show', 'addshow:' + i, true)}</div></div>`).join('');
+}
+
+function showPage(id) {
+  const s = data.shows[id];
+  return `<div class="row">${button('‹ All shows', 'back')}${button('Remove show', 'delshow:' + id)}</div>
+    <h1>${esc(s.title)}</h1><p class="dim">${seenCount(s)} of ${totalCount(s)} episodes watched</p>
+    ${s.seasons.map(season => {
+      const n = season.n, done = Object.keys(s.seen).filter(k => k.startsWith(n + ':')).length;
+      let html = `<div class="line" data-do="season:${n}"><span><b>${esc(season.name)}</b></span><span class="dim" style="flex:none">${done}/${season.count} ${openSeason === n ? '▲' : '▼'}</span></div>`;
+      if (openSeason !== n) return html;
+      const eps = episodes[id + ':' + n];
+      if (!eps) return html + `<p class="dim">${esc(message || 'Loading…')}</p>`;
+      return html + `<div class="row">${button('Mark all aired', 'all:' + n)}${button('Clear season', 'none:' + n)}</div>` +
+        eps.map(e => `<label class="line"><input type="checkbox" data-ep="${n}:${e.episode_number}" ${s.seen[n + ':' + e.episode_number] ? 'checked' : ''}>
+          <span>${e.episode_number}. ${esc(e.name)}<br><span class="dim">${esc(e.air_date || 'No date yet')}</span></span></label>`).join('');
+    }).join('')}`;
+}
+
+function draw() {
+  screen.innerHTML = views[tab]();
+  document.getElementById('tabs').innerHTML = [['search','Search'],['movies','Movies'],['tv','TV'],['services','Services'],['settings','Settings']]
+    .map(([id, label]) => button(label, 'tab:' + id, tab === id)).join('');
+}
+
+/* ---------- 5. ACTIONS (what happens when you tap) ---------- */
+async function search() {
+  results = [];
+  if (!data.key) { message = 'Add your TMDB key in Settings first.'; return draw(); }
+  message = 'Searching…'; draw();
+  const asked = query;
+  try {
+    const found = await tmdb('/search/multi', {query: asked, include_adult: false});
+    if (asked !== query) return;
+    results = found.results.filter(r => r.media_type === 'movie' || r.media_type === 'tv').map(r => ({
+      id: String(r.id), type: r.media_type, title: r.title || r.name,
+      year: (r.release_date || r.first_air_date || '').slice(0, 4), poster: r.poster_path}));
+    message = results.length ? '' : 'Nothing found.';
+  } catch (e) { message = e.message === 'Failed to fetch' ? 'No internet connection.' : e.message; }
+  draw();
+}
+
+// Get the season list for a show. Also used to pick up new seasons later.
+async function loadShow(id) {
+  const d = await tmdb('/tv/' + id);
+  return d.seasons.map(x => ({n: x.season_number, name: x.name, count: x.episode_count}))
+    .sort((a, b) => (a.n || 999) - (b.n || 999));   // "Specials" go last
+}
+
+async function act(action) {
+  const [what, a, b] = action.split(':');
+  message = '';
+  if (what === 'tab') { tab = a; openShow = null; }
+  if (what === 'list') movieList = a;
+  if (what === 'movie') {
+    if (a === 'remove') delete data.movies[b];
+    else {
+      const m = data.movies[b] || results.find(r => r.type === 'movie' && r.id === b);
+      data.movies[b] = {title: m.title, year: m.year, poster: m.poster, status: a};
+    }
+    save();
+  }
+  if (what === 'addshow') {
+    const r = results[a];
+    try {
+      data.shows[r.id] = {title: r.title, year: r.year, poster: r.poster, seasons: await loadShow(r.id), seen: {}};
+      save(); tab = 'tv'; openShow = r.id; openSeason = null;
+    } catch (e) { message = e.message; }
+  }
+  if (what === 'open') {
+    tab = 'tv'; openShow = a; openSeason = null; draw();
+    try { data.shows[a].seasons = await loadShow(a); save(); } catch (e) {}
+  }
+  if (what === 'back') openShow = null;
+  if (what === 'delshow' && confirm('Remove this show and its ticks?')) { delete data.shows[a]; openShow = null; save(); }
+  if (what === 'season') {
+    const n = Number(a), id = openShow;
+    openSeason = openSeason === n ? null : n;
+    draw();
+    if (openSeason !== null && !episodes[id + ':' + n]) {
+      try { episodes[id + ':' + n] = (await tmdb(`/tv/${id}/season/${n}`)).episodes; }
+      catch (e) { message = 'Could not load episodes. Check your internet and key.'; }
+    }
+  }
+  if (what === 'all') {
+    const today = new Date().toLocaleDateString('en-CA');
+    episodes[openShow + ':' + a].filter(e => e.air_date && e.air_date <= today)
+      .forEach(e => data.shows[openShow].seen[a + ':' + e.episode_number] = true);
+    save();
+  }
+  if (what === 'none') {
+    Object.keys(data.shows[openShow].seen).filter(k => k.startsWith(a + ':')).forEach(k => delete data.shows[openShow].seen[k]);
+    save();
+  }
+  if (what === 'delservice' && confirm('Remove this service from the list?')) { data.services.splice(a, 1); save(); }
+  if (what === 'savekey') { data.key = document.getElementById('key').value.trim(); save(); message = 'Key saved. Try a search.'; }
+  if (what === 'backup') {
+    const box = document.getElementById('backupBox');
+    box.value = JSON.stringify({...data, key: ''});   // your key is left out of backups
+    box.select();
+    try { await navigator.clipboard.writeText(box.value); alert('Backup copied. Paste it into a note and keep it.'); }
+    catch (e) { alert('Copy the text in the box and keep it in a note.'); }
+    return;
+  }
+  if (what === 'restore') {
+    try {
+      const copy = JSON.parse(document.getElementById('backupBox').value);
+      if (!copy.movies || !copy.shows || !Array.isArray(copy.services)) throw new Error();
+      if (!confirm('Replace your current lists with this backup?')) return;
+      data = {...copy, key: data.key}; save(); message = 'Backup restored.';
+    } catch (e) { alert('That does not look like a backup from this app.'); return; }
+  }
+  draw();
+}
+
+document.addEventListener('click', e => {
+  const el = e.target.closest('[data-do]');
+  if (el) { e.preventDefault(); act(el.dataset.do); }
+});
+document.addEventListener('change', e => {
+  const t = e.target;
+  if (t.dataset.service !== undefined) { data.services[t.dataset.service].paying = t.checked; save(); }
+  if (t.dataset.ep) {
+    const seen = data.shows[openShow].seen;
+    if (t.checked) seen[t.dataset.ep] = true; else delete seen[t.dataset.ep];
+    save(); draw();
+  }
+});
+document.addEventListener('submit', e => {
+  e.preventDefault();
+  if (e.target.id === 'searchForm') { query = document.getElementById('q').value.trim(); document.activeElement.blur(); if (query) search(); }
+  if (e.target.id === 'serviceForm') {
+    const name = document.getElementById('newService').value.trim();
+    if (name) { data.services.push({name, paying: false}); save(); draw(); }
+  }
+});
+draw();
+</script>
+</body>
+</html>
